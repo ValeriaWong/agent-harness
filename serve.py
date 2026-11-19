@@ -601,6 +601,11 @@ async def agent(session, messages, tools, until, final=False, meter=None):
 MCP_TOOLS_EXTRA = []
 
 
+# System prompts with the task's MCP section appended (set by solve()).
+PLANNER_SYS = PLANNER
+WORKER_SYS = WORKER
+
+
 def worker_tools():
   """Tool list for worker roles: file tools + edit + the task's MCP tools."""
   return TOOLS + MCP_TOOLS_EXTRA
@@ -819,6 +824,7 @@ async def run_checkers(session, task, scratch, files, start, end, meter):
       results.append((kind, False, ["checker skipped: out of time"]))
       continue
     system = ensemble.checker_prompt(kind, scratch, session.workdir)
+    system += MCP_PROMPT
     review = f"## Task\n{task}\n\n## Delivered files\n{file_list}"
     verdict = await agent(
         session,
@@ -869,7 +875,7 @@ async def run_trajectory(session, task, plan, key, total, remaining, meter):
       f" {scratch}/app/files/x). Do not write outside"
       f" {scratch}."
   )
-  work = conversation(WORKER, session, worker_prompt)
+  work = conversation(WORKER_SYS, session, worker_prompt)
   summary = await agent(
       session, work, worker_tools(), untils["worker"], meter=meter
   )
@@ -903,11 +909,17 @@ async def run_trajectory(session, task, plan, key, total, remaining, meter):
     files = await list_scratch_files(session, scratch)
     # Re-run only the checkers that failed, in the remaining fix window.
     rerun = []
-    for kind, was_pass, _ in checkers:
+    for kind, was_pass, old_issues in checkers:
       if was_pass:
         rerun.append((kind, True, []))
         continue
+      if not time_for(session, untils["fix"]):
+        # No time left to re-verify: keep the FAIL, do not let a vacuous
+        # (empty) re-run read as a PASS.
+        rerun.append((kind, False, old_issues))
+        continue
       system = ensemble.checker_prompt(kind, scratch, session.workdir)
+      system += MCP_PROMPT
       file_list = "\n".join(f"- {f}" for f in files) or "(no files written)"
       review = f"## Task\n{task}\n\n## Delivered files\n{file_list}"
       verdict = await agent(
@@ -942,7 +954,9 @@ async def finalize(session, traj):
   """
   result = await session.exec(ensemble.mirror_command(traj["scratch"]))
   await session.log(result["output"].strip() or "mirror: no output")
-  session.final_message = traj["summary"]
+  session.final_message = (
+      traj["summary"] or session.final_message or "Ensemble run complete; see deliverables."
+  )
   return traj["summary"]
 
 
@@ -962,13 +976,17 @@ async def solve(session):
   Returns:
     The winning trajectory's summary message.
   """
-  global MCP, MCP_PROMPT, MCP_TOOLS_EXTRA
+  global MCP, MCP_PROMPT, MCP_TOOLS_EXTRA, PLANNER_SYS, WORKER_SYS
   extra, MCP_PROMPT, MCP = await mcp_tools.connect_mcp(
       session, len(TOOLS)
   )
   MCP_TOOLS_EXTRA = extra
   if MCP_PROMPT:
     await session.log(f"MCP tools connected ({len(MCP)} tools)")
+    # Tell the planner/worker/checkers about the MCP tools (catalog vs
+    # direct mode), mirroring custom-openai's system-prompt wiring.
+    PLANNER_SYS = PLANNER + MCP_PROMPT
+    WORKER_SYS = WORKER + MCP_PROMPT
 
   task = session.instruction
   task_type = ensemble.detect_task_type(task)
@@ -984,7 +1002,7 @@ async def solve(session):
   plan_until = 0 if total is None else total * (1 - PLAN_SHARE)
   plan = await agent(
       session,
-      conversation(PLANNER, session, task),
+      conversation(PLANNER_SYS, session, task),
       read_tools(),
       plan_until,
       meter=plan_meter,
@@ -1005,7 +1023,13 @@ async def solve(session):
     meters.append(meter)
     # E4 early-stop: after T-A and T-B, skip T-C when they agree.
     if key == "B" and n == 3:
-      agg_until = WRAP_UP_SEC
+      # Bound the extraction calls to 10 minutes from now: they run
+      # mid-task, and the task-end floor (WRAP_UP_SEC) would let them
+      # eat into T-C's slice.
+      left = session.time_left()
+      agg_until = (
+          WRAP_UP_SEC if left is None else max(WRAP_UP_SEC, left - 600)
+      )
       for t in trajectories:
         values_by_traj[t["key"]] = await extract_values(
             session, t["scratch"], t["files"], agg_until, agg_meter
@@ -1117,7 +1141,7 @@ async def solve(session):
         )
         # Re-run the winner's worker briefly with the correction.
         work = conversation(
-            WORKER,
+            WORKER_SYS,
             session,
             f"{task}\n\n## Correction\n{fix}",
         )
