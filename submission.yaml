@@ -27,7 +27,11 @@ serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
   # Ensemble trajectories per task (E1/E4): 3 default; checks N=3, rubric
   # N=2 drafts, small tasks N=1 (see ensemble.trajectory_count).
-  ENSEMBLE_N: "3"
+  ENSEMBLE_N: "1"
   # Prompt-token threshold for proactive context compaction (grafted from
   # custom-openai). Lower to "90000" for gpt-oss-120b's 131k window.
-  COMPACT_AT_TOKENS: "150000"
+  COMPACT_AT_TOKENS: "30000"
+  MAX_OUTPUT_TOKENS: "8192"
+  REASONING_EFFORT: "none"
+  MAX_MODEL_CALLS: "40"
+  RESULT_CHARS: "6000"

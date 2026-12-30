@@ -31,9 +31,13 @@ trajectory, checker and aggregation call here uses the same model
 """
 
 import asyncio
+import io
 import json
 import os
 import re
+import shlex
+import zipfile
+from xml.sax.saxutils import escape as xml_escape
 
 import openai
 import taskbridge
@@ -56,7 +60,8 @@ WRAP_UP = {
     "role": "user",
     "content": "Time is up for this step. Stop and reply with your answer.",
 }
-RESULT_CHARS = 20_000  # a longer tool result loses its middle
+RESULT_CHARS = int(os.environ.get("RESULT_CHARS", "6000"))
+MAX_MODEL_CALLS = int(os.environ.get("MAX_MODEL_CALLS", "60"))  # a longer tool result loses its middle
 # Seconds between retries once the SDK's own quick retries are exhausted.
 RETRY_WAITS = (5, 15, 30, 60, 120)
 # How endpoints word a 400 saying the conversation no longer fits the context
@@ -129,15 +134,27 @@ continue without them: what the task requires, what you found in the files, ever
 its path and state), the numbers and decisions so far, and what remains to do. Be specific."""
 
 
+class CallBudget:
+  def __init__(self): self.attempts=0
+  def reserve(self):
+    if MAX_MODEL_CALLS>0 and self.attempts>=MAX_MODEL_CALLS: return False
+    self.attempts+=1; return True
+
 class Meter:
   """Accumulates token usage for one trajectory (E4 cost governor)."""
 
-  def __init__(self):
+  def __init__(self,budget=None):
+    self.budget=budget or CallBudget()
     self.input_tokens = 0
     self.output_tokens = 0
     self.cached_tokens = 0
     self.calls = 0
-
+  
+  @property
+  def attempts(self): return self.budget.attempts
+  @attempts.setter
+  def attempts(self,v): self.budget.attempts=v
+  def reserve(self): return self.budget.reserve()
   def add(self, usage):
     """Adds one model call's usage record."""
     if usage is None:
@@ -273,13 +290,103 @@ def estimate_prompt_tokens(messages):
   return sum(len(json.dumps(m)) for m in messages) // 4
 
 
+def sanitize_tool_pairing(messages):
+  """Returns `messages` with valid assistant/tool-call pairing.
+
+  Strict OpenAI-compatible endpoints (Cohere included) reject a
+  conversation where a `role="tool"` result has no preceding assistant
+  `tool_calls` entry with the same id, or where an assistant tool call
+  is never answered before the next non-tool turn. Compaction can
+  create both shapes when its cut lands inside a tool block, so every
+  sequence sent to the model goes through here first.
+
+  Orphan tool results are kept as user text (their content may still
+  matter); unanswered tool calls are stripped from their assistant
+  turn, dropping the turn entirely when it has no text either.
+
+  Args:
+    messages: Conversation in OpenAI chat format.
+
+  Returns:
+    A new list with the same turns, pairing repaired.
+  """
+  out = []
+  pending = {}  # tool_call_id -> index of its assistant turn in `out`
+
+  def close_pending():
+    """Strips tool calls that no tool result answered."""
+    if not pending:
+      return
+    missing = {}
+    for call_id, index in pending.items():
+      missing.setdefault(index, set()).add(call_id)
+    for index, call_ids in missing.items():
+      assistant = out[index]
+      calls = [
+          call
+          for call in assistant.get("tool_calls") or []
+          if not (isinstance(call, dict) and call.get("id") in call_ids)
+      ]
+      if calls:
+        assistant["tool_calls"] = calls
+      else:
+        assistant.pop("tool_calls", None)
+        if not assistant.get("content"):
+          out[index] = None
+    pending.clear()
+
+  for message in messages:
+    role = message.get("role")
+    if role == "tool":
+      call_id = message.get("tool_call_id")
+      if call_id in pending:
+        out.append(message)
+        del pending[call_id]
+      else:
+        content = message.get("content")
+        text = (
+            content
+            if isinstance(content, str)
+            else json.dumps(content, default=str)
+        )
+        out.append({
+            "role": "user",
+            "content": f"[tool result from earlier turns]\n{text}",
+        })
+      continue
+    close_pending()
+    if role == "assistant" and message.get("tool_calls"):
+      calls = [
+          call
+          for call in message["tool_calls"]
+          if isinstance(call, dict) and call.get("id")
+      ]
+      assistant = dict(message)
+      if calls:
+        assistant["tool_calls"] = calls
+        out.append(assistant)
+        for call in calls:
+          pending[call["id"]] = len(out) - 1
+      elif assistant.get("content"):
+        assistant.pop("tool_calls", None)
+        out.append(assistant)
+    else:
+      out.append(message)
+  close_pending()
+  return [message for message in out if message is not None]
+
+
 async def maybe_compact(session, messages, meter=None):
   """Compacts `messages` in place when the estimate exceeds the threshold.
 
   Grafted from `custom-openai`'s `compact()`, simplified for this
-  non-streaming loop: the older turns (all but the first two and the last
-  six) are replaced by model-written notes, so the run can continue. A
-  failed notes call leaves the conversation untouched.
+  non-streaming loop: the older turns (all but the first two and a
+  recent tail) are replaced by model-written notes, so the run can
+  continue. The tail starts at an aligned cut -- never inside a tool
+  block -- and both the notes call and the compacted conversation are
+  passed through `sanitize_tool_pairing`, so compaction cannot orphan
+  a tool result or strand an unanswered tool call. A failed notes
+  call leaves the conversation untouched (apart from pairing repair).
 
   Args:
     session: Active `taskbridge.Session` for the task.
@@ -289,6 +396,7 @@ async def maybe_compact(session, messages, meter=None):
   Returns:
     `True` when the conversation was compacted.
   """
+  messages[:] = sanitize_tool_pairing(messages)
   if estimate_prompt_tokens(messages) <= COMPACT_AT_TOKENS:
     return False
   cut = len(messages) - 6
@@ -297,11 +405,12 @@ async def maybe_compact(session, messages, meter=None):
   if cut < 10:  # too few turns to be worth a notes call
     return False
   try:
-    reply = await client.chat.completions.create(
+      if meter is not None and not meter.reserve(): return False
+      reply = await client.chat.completions.create(
         model=MODEL,
-        messages=marked(
+        messages=marked(sanitize_tool_pairing(
             messages[:cut] + [{"role": "user", "content": SUMMARY_PROMPT}]
-        ),
+        )),
         tool_choice="none",
         reasoning_effort=EFFORT,
         max_completion_tokens=MAX_OUTPUT_TOKENS,
@@ -315,9 +424,13 @@ async def maybe_compact(session, messages, meter=None):
   if not text:
     await session.log("context: the notes came back empty, so kept turns")
     return False
-  messages[:] = messages[:2] + [
+  # Tail from the aligned `cut`, not a fixed last-six slice: when the
+  # cut backed up over a tool block, `messages[-6:]` would start
+  # mid-block and orphan its tool results (Cohere: 400 "tool call id
+  # not found").
+  messages[:] = sanitize_tool_pairing(messages[:2] + [
       {"role": "user", "content": f"[notes from earlier turns]\n{text}"}
-  ] + messages[-6:]
+  ] + messages[cut:])
   await session.log("context: compacted conversation into notes")
   return True
 
@@ -479,6 +592,11 @@ def conversation(system, session, prompt):
   ]
 
 
+def _tool_signature(call):
+  fn = call.get("function") or {}
+  return (fn.get("name", ""), fn.get("arguments", ""))
+
+
 async def agent(session, messages, tools, until, final=False, meter=None):
   """Runs the tool-calling loop on `messages` until the model answers.
 
@@ -502,9 +620,13 @@ async def agent(session, messages, tools, until, final=False, meter=None):
   """
   # head: the start of an answer cut off at the output limit
   nudges, head, waits = 0, "", iter(RETRY_WAITS)
+  last_tool_sig, tool_streak, repeat_stop = None, 0, False
   while True:
     left = session.time_left()  # None when the task has no time limit
-    wrap_up = left is not None and left < until
+    calls_used = max(getattr(meter, "calls", 0), getattr(meter, "attempts", 0)) if meter else 0
+    if MAX_MODEL_CALLS > 0 and calls_used >= MAX_MODEL_CALLS:
+      return head  # cap reached: stop gracefully, written files stay
+    wrap_up = (left is not None and left < until) or repeat_stop or (MAX_MODEL_CALLS > 0 and calls_used >= MAX_MODEL_CALLS - 1)
     if wrap_up and messages[-1:] != [WRAP_UP]:  # asked once, also on a retry
       messages.append(dict(WRAP_UP))
     # A call still running when the wrap-up starts is stopped. The wrap-up call
@@ -517,6 +639,9 @@ async def agent(session, messages, tools, until, final=False, meter=None):
     else:
       timeout = left - until
     await maybe_compact(session, messages, meter)
+    if meter is not None:
+      reserve_ok=meter.reserve()
+    if meter is not None and not reserve_ok: return head
     try:
       reply = await asyncio.wait_for(
           client.chat.completions.create(
@@ -582,7 +707,16 @@ async def agent(session, messages, tools, until, final=False, meter=None):
       await session.log(
           f"{call['function']['name']} {call['function']['arguments'][:200]}"
       )
-      content = await run_tool(session, call["function"])
+      sig = _tool_signature(call)
+      tool_streak = tool_streak + 1 if sig == last_tool_sig else 1
+      last_tool_sig = sig
+      if tool_streak >= 4:
+        repeat_stop = True
+        content = "STOP: same tool call with identical arguments 4 times in a row; not executed. Wrapping up with current files."
+      elif tool_streak == 3:
+        content = "WARNING: same tool call with identical arguments 3 times in a row; not executed. Change approach or finish; a 4th identical call stops tool use."
+      else:
+        content = await run_tool(session, call["function"])
       messages.append(
           {"role": "tool", "tool_call_id": call["id"], "content": content}
       )
@@ -684,6 +818,228 @@ async def list_scratch_files(session, scratch):
   return [line for line in result["output"].splitlines() if line.strip()]
 
 
+# Cap on input files named in the worker prompt; beyond this the worker
+# is told to list the rest itself.
+MAX_INPUT_LISTING = 100
+# Cap on the workdir snapshot used as the harvest baseline; a task
+# with more files than this still harvests, but inputs past the cap
+# are unknown to the baseline and could be mistaken for new files.
+MAX_WORKDIR_SNAPSHOT = 10000
+# Harvest safety caps: a runaway worker must not flood the scratch
+# mirror (and the artifacts budget) with intermediate junk.
+MAX_HARVEST_FILES = 100
+MAX_HARVEST_FILE_BYTES = 128 * 1024 * 1024
+MAX_HARVEST_TOTAL_BYTES = 256 * 1024 * 1024
+# Never harvested: bytecode and OS litter. Log files are harvested
+# (they can be the deliverable) but annotated in the log line.
+HARVEST_SKIP_EXTS = {".pyc", ".pyo"}
+HARVEST_SKIP_NAMES = {".DS_Store", "Thumbs.db"}
+# Directory names that mark a likely deliverable location; harvested
+# first when the caps bite.
+HARVEST_PRIORITY_DIRS = {"output", "outputs", "results", "deliverables"}
+
+
+async def list_workdir_files(session, limit):
+  """Lists files under the workdir, excluding scratch/VCS/cache dirs.
+
+  Returns:
+    List of `(path, size_bytes)` sorted by path, at most `limit`
+    entries.
+  """
+  workdir = (session.workdir or "/").rstrip("/") or "/"
+  scratch_root = (
+      f"/{SCRATCH_ROOT}" if workdir == "/" else f"{workdir}/{SCRATCH_ROOT}"
+  )
+  prune = " -o ".join(
+      f"-path {shlex.quote(p)}" for p in (
+          scratch_root, "*/.git", "*/__pycache__", "*/node_modules",
+          "*/.venv", "/proc", "/sys", "/dev",
+      )
+  )
+  command = (
+      f"find {shlex.quote(workdir)} -maxdepth 8 "
+      f"\\( {prune} \\) -prune -o -type f "
+      f"-printf '%s\\t%p\\n' 2>/dev/null | sort -t '\t' -k 2 "
+      f"| head -n {limit}"
+  )
+  result = await session.exec(command)
+  if result["exit_code"] != 0:
+    return []
+  entries = []
+  for line in result["output"].splitlines():
+    size, sep, path = line.partition("\t")
+    if sep and size.strip().isdigit() and path.strip():
+      entries.append((path.strip(), int(size)))
+  return entries
+
+
+async def list_input_files(session):
+  """Lists task input files already present in the container.
+
+  The worker prompt previously named no inputs at all -- only the
+  system prompt said bash starts in the workdir -- and a weak worker
+  twice replied that the inputs/tables/standards were absent instead
+  of exploring. Naming the files (path + size) up front removes that
+  failure mode. The trajectories' own scratch tree and VCS/cache dirs
+  are excluded.
+
+  Returns:
+    List of `(path, size_bytes)` sorted by path, at most
+    `MAX_INPUT_LISTING + 1` entries (the extra entry signals "more").
+  """
+  return await list_workdir_files(session, MAX_INPUT_LISTING + 1)
+
+
+def select_harvest_candidates(entries, baseline, scratch):
+  """Picks new workdir files worth mirroring into the scratch dir.
+
+  A candidate is a path absent from the pre-trajectory `baseline`
+  snapshot (so task inputs are never recycled, even if the worker
+  edited them in place), outside the scratch tree, non-empty, and
+  not bytecode/OS litter. Caps bound the count and total bytes;
+  files under output-like directories win when the caps bite.
+
+  Args:
+    entries: `(path, size_bytes)` list from `list_workdir_files`.
+    baseline: Set of paths present before the trajectory started.
+    scratch: Trajectory scratch dir the files will be mirrored into.
+
+  Returns:
+    `(selected, skipped)` lists of `(path, size_bytes)`; `skipped`
+    holds candidates dropped by the caps or filters, for logging.
+  """
+  candidates = []
+  skipped = []
+  for path, size in entries:
+    if path in baseline or path.startswith(scratch.rstrip("/") + "/"):
+      continue
+    name = os.path.basename(path)
+    ext = os.path.splitext(name)[1].lower()
+    if (
+        size <= 0
+        or ext in HARVEST_SKIP_EXTS
+        or name in HARVEST_SKIP_NAMES
+        or "__pycache__" in path.split("/")
+        or ".git" in path.split("/")
+    ):
+      skipped.append((path, size))
+      continue
+    candidates.append((path, size))
+
+  def priority(item):
+    path, _ = item
+    parts = set(path.split("/"))
+    return (0 if parts & HARVEST_PRIORITY_DIRS else 1, path)
+
+  candidates.sort(key=priority)
+  selected = []
+  total = 0
+  for path, size in candidates:
+    if (
+        len(selected) >= MAX_HARVEST_FILES
+        or size > MAX_HARVEST_FILE_BYTES
+        or total + size > MAX_HARVEST_TOTAL_BYTES
+    ):
+      skipped.append((path, size))
+      continue
+    selected.append((path, size))
+    total += size
+  return selected, skipped
+
+
+async def harvest_deliverables(session, scratch, baseline, known):
+  """Mirrors new workdir files into the scratch dir (harvest fallback).
+
+  The fire-test rerun worker read its inputs but wrote the memo to
+  `output/` in the workdir instead of the scratch mirror path;
+  `mirrored 0 files`, the empty-output guard fired three times, and
+  the score stayed 0. A weak worker cannot be relied on to follow
+  the mirror-path instruction, so the harness recovers: any file
+  created outside scratch since the trajectory baseline is copied
+  to `scratch` + its absolute path, where the self-checks, checkers
+  and placeholder detection then see it. Files already mirrored
+  (`known` scratch paths) are not overwritten.
+
+  Args:
+    session: Active `taskbridge.Session` for the task.
+    scratch: Trajectory scratch dir inside the container.
+    baseline: Set of workdir paths present before the trajectory.
+    known: Current scratch file list from `list_scratch_files`.
+
+  Returns:
+    List of scratch paths harvested by this call.
+  """
+  entries = await list_workdir_files(session, MAX_WORKDIR_SNAPSHOT)
+  selected, skipped = select_harvest_candidates(
+      entries, baseline, scratch
+  )
+  harvested = []
+  for path, size in selected:
+    dest = scratch.rstrip("/") + path
+    if dest in known:
+      continue
+    command = (
+        f"mkdir -p {shlex.quote(os.path.dirname(dest))} && "
+        f"cp -- {shlex.quote(path)} {shlex.quote(dest)}"
+    )
+    result = await session.exec(command)
+    if result["exit_code"] == 0:
+      harvested.append(dest)
+      known.append(dest)
+      tag = " (log)" if path.lower().endswith(".log") else ""
+      await session.log(
+          f"harvested deliverable: {path} ({size} bytes){tag} "
+          f"-> {dest}"
+      )
+    else:
+      await session.log(f"harvest failed: {path} -> {dest}")
+  if skipped:
+    await session.log(
+        f"harvest skipped {len(skipped)} file(s) "
+        f"(junk or over caps): "
+        + ", ".join(p for p, _ in skipped[:10])
+    )
+  return harvested
+
+
+def format_input_inventory(entries, workdir, scratch):
+  """Formats the worker prompt's task-input section.
+
+  Args:
+    entries: `(path, size_bytes)` list from `list_input_files`.
+    workdir: Container working directory the inputs live under.
+    scratch: Trajectory scratch dir deliverables are written to.
+
+  Returns:
+    Prompt section naming the inputs, or, when the listing came back
+    empty, explicit instructions to explore before claiming anything
+    is missing.
+  """
+  if not entries:
+    return (
+        "## Task input files\n"
+        f"The harness could not list {workdir} for you. Before "
+        "claiming any input is missing, list the working directory "
+        f"yourself (e.g. `find {workdir} -type f | head -100`), read "
+        "the task instructions again for the input paths, and open "
+        "the inputs you find. Deliverables go under "
+        f"{scratch}, mirroring their final absolute container path."
+    )
+  shown = entries[:MAX_INPUT_LISTING]
+  lines = [f"- {path} ({size} bytes)" for path, size in shown]
+  if len(entries) > MAX_INPUT_LISTING:
+    lines.append(
+        f"- ... and more (list {workdir} yourself for the rest)"
+    )
+  return (
+      "## Task input files\n"
+      "These files are already in the container; read the ones the "
+      "task refers to before starting, and do not claim inputs, "
+      "tables or standards are missing without checking this list "
+      "and opening the files:\n" + "\n".join(lines)
+  )
+
+
 def parse_json_reply(text):
   """Extracts the first JSON object from a model reply, or `None`."""
   if not text:
@@ -782,16 +1138,392 @@ async def run_self_checks(session, files):
     files: Deliverable file paths under the trajectory's scratch dir.
 
   Returns:
-    `(passed, total)` counts of self-check commands run.
+    `(passed, total, failures)` where `failures` is a list of dicts with
+    `command`, `exit_code` and `output` (last 2000 chars) per failed
+    command, so the exact error (e.g. an import `AttributeError`) can be
+    fed back to the worker in a fix round instead of being discarded.
   """
   commands = ensemble.self_check_commands(files)
   passed = 0
+  failures = []
   for command in commands:
     result = await session.exec(command)
     if result["exit_code"] == 0:
       passed += 1
+    else:
+      failures.append({
+          "command": command,
+          "exit_code": result["exit_code"],
+          "output": (result.get("output") or "")[-2000:],
+      })
     await session.log(f"self-check: {command[:120]} -> {result['exit_code']}")
-  return passed, len(commands)
+  return passed, len(commands), failures
+
+
+def format_self_check_failures(failures):
+  """Formats self-check failures for the worker's fix-round prompt.
+
+  Args:
+    failures: Failure dicts from `run_self_checks`.
+
+  Returns:
+    Human-readable block naming each failed command, its exit code and
+    the tail of its output (empty string when there are no failures).
+  """
+  blocks = []
+  for failure in failures:
+    blocks.append(
+        f"Self-check command failed (exit code {failure['exit_code']}):\n"
+        f"  {failure['command']}\n"
+        f"Output (tail):\n{failure['output']}"
+    )
+  return "\n\n".join(blocks)
+
+
+def empty_deliverable_issue(scratch):
+  """Synthetic failure issue for a trajectory that wrote no files.
+
+  A worker that replies e.g. "input files not found" without writing
+  any deliverable produces no self-check commands and (previously)
+  checker verdicts on an empty file list, so no fix round ever fired
+  and the task scored 0. This issue guarantees a fix round instead.
+
+  Args:
+    scratch: Trajectory scratch dir inside the container.
+
+  Returns:
+    Issue text instructing the worker to locate inputs and write the
+    required deliverables under the scratch mirror path.
+  """
+  return (
+      "No deliverable files were written: your scratch workspace "
+      f"{scratch} is empty, so there is nothing to grade. Do not just "
+      "reply that files cannot be found. First list the task's input "
+      "files (e.g. find the working directory and read the task "
+      "instructions again to locate them), then write every required "
+      f"deliverable under {scratch}, mirroring its final absolute "
+      "container path (final /app/files/x lives at "
+      f"{scratch}/app/files/x). A reply without files scores 0."
+  )
+
+
+# Magic bytes a real file of each binary extension must start with.
+BINARY_MAGIC = {
+    ".docx": b"PK\x03\x04",  # zip container
+    ".xlsx": b"PK\x03\x04",
+    ".pptx": b"PK\x03\x04",
+    ".zip": b"PK\x03\x04",
+    ".pdf": b"%PDF",
+    ".png": b"\x89PNG",
+    ".jpg": b"\xff\xd8\xff",
+    ".jpeg": b"\xff\xd8\xff",
+    ".gif": b"GIF8",
+}
+# Explicit give-up phrasing; only counted in small files, so a real
+# memo discussing e.g. missing data at length is not flagged.
+PLACEHOLDER_PHRASES = (
+    "unable to prepare",
+    "cannot prepare",
+    "could not prepare",
+    "unable to complete",
+    "unable to produce",
+    "cannot produce",
+    "could not find the file",
+    "input files not found",
+    "required tables",
+    "standards were absent",
+    "files were absent",
+    "not provided to me",
+)
+PLACEHOLDER_MAX_BYTES = 8192
+
+
+def classify_placeholder(path, size, head, text):
+  """Returns a placeholder issue for one deliverable, or `None`.
+
+  Two narrow checks only, to avoid flagging legitimate small files:
+  a binary extension whose content lacks the format's magic bytes
+  (the M1.2 rerun wrote a 252-byte plain-text `memo.docx`), and a
+  small file whose text is explicit give-up phrasing.
+  """
+  ext = os.path.splitext(path)[1].lower()
+  magic = BINARY_MAGIC.get(ext)
+  if magic and not head.startswith(magic):
+    return (
+        f"Placeholder deliverable: {path} ({size} bytes) has a "
+        f"{ext} extension but is not a real {ext} file (wrong file "
+        "signature -- it looks like plain text saying the work could "
+        "not be done). Generate the real file from the task input "
+        "files listed in your instructions, in the format the task "
+        "asks for."
+    )
+  if size <= PLACEHOLDER_MAX_BYTES and text:
+    lowered = text.lower()
+    for phrase in PLACEHOLDER_PHRASES:
+      if phrase in lowered:
+        return (
+            f"Placeholder deliverable: {path} ({size} bytes) says "
+            f"\"{phrase}\" instead of containing the deliverable. "
+            "Use the task input files listed in your instructions "
+            "and write the real deliverable; a note explaining why "
+            "it is missing scores 0."
+        )
+  return None
+
+
+async def placeholder_issues(session, files):
+  """Synthetic failure issues for placeholder deliverables.
+
+  Reads each file's size, head bytes and (when small) text inside
+  the container and classifies them with `classify_placeholder`, so
+  a placeholder feeds a fix round exactly like an empty output did.
+  """
+  if not files:
+    return []
+  script = (
+      "import json,os,sys;"
+      "out=[];"
+      "[out.append({'path':p,'size':os.path.getsize(p),"
+      "'head':open(p,'rb').read(16).hex(),"
+      "'text':open(p,'rb').read(8192).decode('utf-8','ignore')"
+      " if os.path.getsize(p)<=8192 else ''})"
+      " for p in sys.argv[1:] if os.path.isfile(p)];"
+      "print(json.dumps(out))"
+  )
+  command = "python3 -c " + shlex.quote(script) + " " + " ".join(
+      shlex.quote(f) for f in files
+  )
+  result = await session.exec(command)
+  if result["exit_code"] != 0:
+    return []
+  try:
+    records = json.loads(result["output"])
+  except ValueError:
+    return []
+  issues = []
+  for record in records:
+    issue = classify_placeholder(
+        record["path"],
+        record["size"],
+        bytes.fromhex(record["head"]),
+        record.get("text", ""),
+    )
+    if issue:
+      issues.append(issue)
+  return issues
+
+
+# A text .docx larger than this is left alone (placeholder detection
+# still flags it); real memos are far smaller.
+MAX_DOCX_TEXT_BYTES = 2_000_000
+
+
+def _docx_paragraph(text, style=None):
+  """One WordprocessingML paragraph; `style` is a paragraph style id."""
+  text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+  text = re.sub(r"`([^`]+)`", r"\1", text)
+  ppr = f'<w:pPr><w:pStyle w:val="{style}"/></w:pPr>' if style else ""
+  return (
+      f"<w:p>{ppr}<w:r><w:t xml:space=\"preserve\">"
+      f"{xml_escape(text)}</w:t></w:r></w:p>"
+  )
+
+
+def _docx_table(rows):
+  """A WordprocessingML table from rows of cell strings."""
+  out = [
+      '<w:tbl><w:tblPr><w:tblStyle w:val="TableGrid"/>'
+      '<w:tblW w:w="0" w:type="auto"/></w:tblPr>'
+  ]
+  for row in rows:
+    out.append("<w:tr>")
+    for cell in row:
+      out.append(f"<w:tc>{_docx_paragraph(cell.strip())}</w:tc>")
+    out.append("</w:tr>")
+  out.append("</w:tbl>")
+  return "".join(out)
+
+
+def markdown_to_docx_bytes(text):
+  """Builds a minimal valid .docx from plain text / Markdown.
+
+  Standard library only (zipfile + hand-written WordprocessingML), so
+  it works in the harness process with no python-docx dependency.
+  Headings (`#`..`######`), paragraphs, bullet/numbered lines and
+  pipe tables are converted coarsely; inline `**bold**` and code
+  ticks are stripped to their text. The result starts with the zip
+  magic bytes, so placeholder detection passes it as a real .docx.
+
+  Args:
+    text: Deliverable content as plain text or Markdown.
+
+  Returns:
+    Bytes of a valid .docx (OOXML zip) document.
+  """
+  body = []
+  lines = text.replace("\r\n", "\n").split("\n")
+  i = 0
+  while i < len(lines):
+    line = lines[i].rstrip()
+    stripped = line.strip()
+    if not stripped:
+      i += 1
+      continue
+    # Pipe table: header row, --- separator row, then body rows.
+    if (
+        stripped.startswith("|")
+        and i + 1 < len(lines)
+        and re.fullmatch(r"\|?[\s:|-]+\|?", lines[i + 1].strip())
+        and "-" in lines[i + 1]
+    ):
+      rows = [[c for c in stripped.strip("|").split("|")]]
+      i += 2
+      while i < len(lines) and lines[i].strip().startswith("|"):
+        rows.append([c for c in lines[i].strip().strip("|").split("|")])
+        i += 1
+      body.append(_docx_table(rows))
+      continue
+    heading = re.match(r"(#{1,6})\s+(.*)", stripped)
+    if heading:
+      level = min(len(heading.group(1)), 3)
+      body.append(_docx_paragraph(heading.group(2), f"Heading{level}"))
+    elif re.match(r"[-*+]\s+", stripped):
+      body.append(_docx_paragraph("• " + stripped[2:]))
+    else:
+      body.append(_docx_paragraph(stripped))
+    i += 1
+  if not body:
+    body.append(_docx_paragraph(""))
+  document = (
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      '<w:document xmlns:w="http://schemas.openxmlformats.org/'
+      'wordprocessingml/2006/main"><w:body>'
+      + "".join(body)
+      + "</w:body></w:document>"
+  )
+  styles = (
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      '<w:styles xmlns:w="http://schemas.openxmlformats.org/'
+      'wordprocessingml/2006/main">'
+      + "".join(
+          f'<w:style w:type="paragraph" w:styleId="Heading{n}">'
+          f'<w:name w:val="heading {n}"/><w:pPr><w:outlineLvl '
+          f'w:val="{n - 1}"/></w:pPr><w:rPr><w:b/><w:sz '
+          f'w:val="{36 - 4 * n}"/></w:rPr></w:style>'
+          for n in (1, 2, 3)
+      )
+      + '<w:style w:type="table" w:styleId="TableGrid">'
+      '<w:name w:val="Table Grid"/><w:tblPr><w:tblBorders>'
+      + "".join(
+          f'<w:{edge} w:val="single" w:sz="4"/>'
+          for edge in ("top", "left", "bottom", "right", "insideH",
+                       "insideV")
+      )
+      + "</w:tblBorders></w:tblPr></w:style></w:styles>"
+  )
+  content_types = (
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      '<Types xmlns="http://schemas.openxmlformats.org/package/2006/'
+      'content-types">'
+      '<Default Extension="rels" ContentType="application/vnd.'
+      'openxmlformats-package.relationships+xml"/>'
+      '<Default Extension="xml" ContentType="application/xml"/>'
+      '<Override PartName="/word/document.xml" ContentType="application/'
+      'vnd.openxmlformats-officedocument.wordprocessingml.document.'
+      'main+xml"/>'
+      '<Override PartName="/word/styles.xml" ContentType="application/'
+      'vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>'
+      "</Types>"
+  )
+  rels = (
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      '<Relationships xmlns="http://schemas.openxmlformats.org/'
+      'package/2006/relationships">'
+      '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/'
+      'officeDocument/2006/relationships/officeDocument" '
+      'Target="word/document.xml"/></Relationships>'
+  )
+  doc_rels = (
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      '<Relationships xmlns="http://schemas.openxmlformats.org/'
+      'package/2006/relationships">'
+      '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/'
+      'officeDocument/2006/relationships/styles" '
+      'Target="styles.xml"/></Relationships>'
+  )
+  buffer = io.BytesIO()
+  with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+    archive.writestr("[Content_Types].xml", content_types)
+    archive.writestr("_rels/.rels", rels)
+    archive.writestr("word/document.xml", document)
+    archive.writestr("word/styles.xml", styles)
+    archive.writestr("word/_rels/document.xml.rels", doc_rels)
+  return buffer.getvalue()
+
+
+def _is_probably_text(data):
+  """True when `data` decodes as mostly-printable UTF-8 text."""
+  if not data or len(data) > MAX_DOCX_TEXT_BYTES:
+    return False
+  try:
+    text = data.decode("utf-8")
+  except UnicodeDecodeError:
+    return False
+  printable = sum(ch.isprintable() or ch in "\n\r\t" for ch in text)
+  return printable >= 0.95 * len(text)
+
+
+async def convert_text_docx_files(session, files):
+  """Converts plain-text .docx deliverables into real .docx files.
+
+  Three fire-test rounds scored 0 because the worker wrote memo text
+  into a .docx path; placeholder detection flagged it but the model
+  could not produce OOXML. Format is mechanical, so the harness does
+  it: a .docx whose content is plain text/Markdown is rewritten in
+  place as a valid docx (see `markdown_to_docx_bytes`) before
+  placeholder detection and checkers run. A real docx (zip magic) is
+  left untouched, and so is explicit give-up text -- converting
+  "unable to prepare" would launder a placeholder into a valid file;
+  it stays flagged and feeds a fix round instead.
+
+  TODO(xlsx): the same fallback for plain-text/CSV .xlsx (minimal
+  OOXML spreadsheet via zipfile) is not implemented yet.
+
+  Args:
+    session: Active `taskbridge.Session` for the task.
+    files: Deliverable file paths under the scratch dir.
+
+  Returns:
+    List of paths converted by this call.
+  """
+  converted = []
+  for path in files:
+    if os.path.splitext(path)[1].lower() != ".docx":
+      continue
+    try:
+      data = await session.read_file(path)
+    except Exception:  # unreadable: placeholder detection will flag it
+      continue
+    if data.startswith(BINARY_MAGIC[".docx"]):
+      continue  # already a real docx
+    if not _is_probably_text(data):
+      continue
+    text = data.decode("utf-8", "replace")
+    if len(data) <= PLACEHOLDER_MAX_BYTES and any(
+        phrase in text.lower() for phrase in PLACEHOLDER_PHRASES
+    ):
+      continue  # give-up note, not a memo: keep it a placeholder
+    docx = markdown_to_docx_bytes(text)
+    try:
+      await session.write_file(path, docx)
+    except Exception:
+      continue
+    await session.log(
+        f"converted text deliverable to docx: {path} "
+        f"({len(data)} -> {len(docx)} bytes)"
+    )
+    converted.append(path)
+  return converted
 
 
 async def run_checkers(session, task, scratch, files, start, end, meter):
@@ -843,8 +1575,10 @@ async def run_trajectory(session, task, plan, key, total, remaining, meter):
   """Runs one E1 trajectory: worker (strategy) + E2 checkers + fix rounds.
 
   The worker writes deliverables under the trajectory's scratch dir,
-  mirroring their final absolute paths. Checkers verify the scratch
-  files; their issues feed fix rounds (max `MAX_FIX_ROUNDS`).
+  mirroring their final absolute paths. Self-checks execute code
+  deliverables and checkers verify the scratch files; both feed fix
+  rounds (max `MAX_FIX_ROUNDS`), with self-check failure output quoted
+  verbatim so runtime errors are visible and fixable.
 
   Args:
     session: Active `taskbridge.Session` for the task.
@@ -857,7 +1591,8 @@ async def run_trajectory(session, task, plan, key, total, remaining, meter):
 
   Returns:
     Dict with `key`, `scratch`, `summary`, `files`, `checkers` and
-    `self_checks` (a `(passed, total)` tuple, filled in later).
+    `self_checks` (a `(passed, total, failures)` tuple from the last
+    self-check run in this trajectory).
   """
   strategy = ensemble.STRATEGIES[key]
   scratch = scratch_path(session, key)
@@ -867,37 +1602,94 @@ async def run_trajectory(session, task, plan, key, total, remaining, meter):
       if start is not None
       else {"worker": 0, "verify": 0, "fix": 0}
   )
+  # Snapshot the workdir before the worker runs: it names the inputs
+  # in the prompt and is the baseline the harvest fallback diffs
+  # against, so inputs are never recycled as deliverables.
+  snapshot = await list_workdir_files(session, MAX_WORKDIR_SNAPSHOT)
+  baseline = {path for path, _ in snapshot}
+  inventory = format_input_inventory(
+      snapshot[:MAX_INPUT_LISTING + 1], session.workdir, scratch
+  )
+  harvested = []
+  converted = []
   worker_prompt = (
       f"{task}\n\n## Plan\n{plan}\n\n## Strategy ({strategy['title']})\n"
-      f"{strategy['prompt']}\n\n## Workspace\n"
+      f"{strategy['prompt']}\n\n{inventory}\n\n## Workspace\n"
       f"Write every deliverable under {scratch}, mirroring its final"
       " absolute container path (final /app/files/x lives at"
       f" {scratch}/app/files/x). Do not write outside"
-      f" {scratch}."
+      f" {scratch}. For a .docx deliverable you may write plain"
+      " text or Markdown content at the .docx path (or draft it as"
+      " .md first); the harness converts text at a .docx path into a"
+      " real Word file, so spend your effort on the content, not"
+      " the file format."
   )
   work = conversation(WORKER_SYS, session, worker_prompt)
   summary = await agent(
       session, work, worker_tools(), untils["worker"], meter=meter
   )
   files = await list_scratch_files(session, scratch)
-  checkers = await run_checkers(
-      session, task, scratch, files, untils["worker"], untils["verify"], meter
+  # Harvest fallback: recover deliverables the worker wrote outside
+  # the scratch mirror (e.g. workdir/output/) before judging the
+  # trajectory empty or placeholder-only.
+  harvested += await harvest_deliverables(
+      session, scratch, baseline, files
   )
+  if harvested:
+    files = await list_scratch_files(session, scratch)
+  # Format fallback: text written at a .docx path becomes a real
+  # docx before placeholder detection judges it.
+  converted += await convert_text_docx_files(session, files)
+  placeholders = await placeholder_issues(session, files)
+  if placeholders:
+    await session.log(
+        f"placeholder deliverable: {len(placeholders)} file(s) flagged"
+    )
+  if files:
+    self_checks = await run_self_checks(session, files)
+    checkers = await run_checkers(
+        session, task, scratch, files, untils["worker"], untils["verify"],
+        meter
+    )
+  else:
+    # Empty-output guard: no deliverables means nothing for the
+    # self-checks or checkers to review; skip both (saves checker
+    # tokens) and let the synthetic empty-deliverable issue below
+    # guarantee a fix round.
+    await session.log("empty deliverable: worker wrote no files")
+    self_checks = (0, 0, [])
+    checkers = []
   for _ in range(MAX_FIX_ROUNDS):
     failed = [c for c in checkers if not c[1]]
-    if not failed:
+    self_failures = self_checks[2]
+    if files and not failed and not self_failures and not placeholders:
       break
     if not time_for(session, untils["fix"]):
       break
-    issues = "\n".join(
-        f"{kind}: " + "; ".join(iss) for kind, _, iss in failed
-    )
+    sections = []
+    if not files:
+      sections.append(empty_deliverable_issue(scratch))
+    if placeholders:
+      sections.append("\n".join(placeholders))
+    if self_failures:
+      sections.append(
+          "Your code deliverables failed the harness self-checks"
+          " (the commands were actually executed):\n"
+          + format_self_check_failures(self_failures)
+      )
+    if failed:
+      issues = "\n".join(
+          f"{kind}: " + "; ".join(iss) for kind, _, iss in failed
+      )
+      sections.append(
+          "Independent checkers reviewed your files and found these"
+          f" gaps:\n{issues}"
+      )
     work.append({
         "role": "user",
         "content": (
-            "Independent checkers reviewed your files and found these"
-            f" gaps:\n{issues}\n\nFix them, then reply with your updated"
-            " summary."
+            "\n\n".join(sections)
+            + "\n\nFix them, then reply with your updated summary."
         ),
     })
     summary = (
@@ -907,6 +1699,40 @@ async def run_trajectory(session, task, plan, key, total, remaining, meter):
         or summary
     )
     files = await list_scratch_files(session, scratch)
+    # Harvest again after every fix round: a worker that wrote to
+    # the wrong path once tends to do it again.
+    new_harvest = await harvest_deliverables(
+        session, scratch, baseline, files
+    )
+    if new_harvest:
+      harvested += new_harvest
+      files = await list_scratch_files(session, scratch)
+    converted += await convert_text_docx_files(session, files)
+    placeholders = await placeholder_issues(session, files)
+    if placeholders:
+      await session.log(
+          f"placeholder deliverable: still {len(placeholders)} after fix"
+      )
+    if not files:
+      # Still (or newly) empty: the empty-deliverable issue fires
+      # again next round; skip self-checks/checkers on nothing.
+      await session.log("empty deliverable: still no files after fix")
+      self_checks = (0, 0, [])
+      checkers = []
+      continue
+    if time_for(session, untils["fix"]):
+      self_checks = await run_self_checks(session, files)
+    # No time left to re-verify: keep the previous self-check result,
+    # so a known failure stays a failure instead of a vacuous PASS.
+    if not checkers:
+      # Checkers were skipped on empty output; now that files exist,
+      # run the full checker ensemble in the remaining fix window.
+      # Out of time, run_checkers records skipped FAILs, never PASS.
+      checkers = await run_checkers(
+          session, task, scratch, files, untils["verify"], untils["fix"],
+          meter
+      )
+      continue
     # Re-run only the checkers that failed, in the remaining fix window.
     rerun = []
     for kind, was_pass, old_issues in checkers:
@@ -932,13 +1758,28 @@ async def run_trajectory(session, task, plan, key, total, remaining, meter):
       is_pass, issues = ensemble.parse_verdict(verdict)
       rerun.append((kind, is_pass, issues))
     checkers = rerun
+  if not files and not checkers:
+    # Fix rounds exhausted (or out of time) with still no deliverables:
+    # record explicit checker FAILs so empty output never reads as a
+    # vacuous PASS in the trajectory record.
+    checkers = [
+        (kind, False, [empty_deliverable_issue(scratch)])
+        for kind, _ in ensemble.CHECKERS
+    ]
+  if placeholders:
+    # Fix rounds exhausted with placeholders still in place: record an
+    # explicit FAIL so a placeholder never reads as a checker PASS.
+    checkers = checkers + [("placeholder", False, placeholders)]
   return {
       "key": key,
       "scratch": scratch,
       "summary": summary or "",
       "files": files,
       "checkers": checkers,
-      "self_checks": (0, 0),
+      "self_checks": self_checks,
+      "placeholder_issues": placeholders,
+      "harvested": harvested,
+      "converted_docx": converted,
   }
 
 
@@ -998,7 +1839,7 @@ async def solve(session):
   await session.log(f"ensemble: running {n} trajectories")
 
   # Shared planner (strategy-neutral; strategies vary the worker).
-  plan_meter = Meter()
+  budget=CallBudget(); plan_meter=Meter(budget)
   plan_until = 0 if total is None else total * (1 - PLAN_SHARE)
   plan = await agent(
       session,
@@ -1011,11 +1852,11 @@ async def solve(session):
 
   trajectories = []
   meters = [plan_meter]
-  agg_meter = Meter()
+  agg_meter=Meter(budget)
   values_by_traj = {}
   keys = ["A", "B", "C"][:n]
   for i, key in enumerate(keys):
-    meter = Meter()
+    meter=Meter(budget)
     traj = await run_trajectory(
         session, task, plan, key, total, n - i, meter
     )
@@ -1052,6 +1893,9 @@ async def solve(session):
       f.endswith((".py", ".ifc")) for t in trajectories for f in t["files"]
   )
   if has_code:
+    # Re-run at aggregation for a fresh verdict on the final files;
+    # each record is (passed, total, failures) and selection below
+    # compares (passed, total), so failures stay available for logging.
     for t in trajectories:
       t["self_checks"] = await run_self_checks(session, t["files"])
   for t in trajectories:
